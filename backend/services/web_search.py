@@ -2,8 +2,15 @@ import requests
 import json
 import os
 from typing import List, Dict, Optional
-from googlesearch import search
 import logging
+
+# Optional import for local/dev; on Lambda we avoid this dependency to keep the
+# package small and costs low. We'll provide a simple HTTP-based fallback.
+try:
+    from googlesearch import search  # type: ignore
+    _HAVE_GOOGLESEARCH = True
+except Exception:
+    _HAVE_GOOGLESEARCH = False
 
 logger = logging.getLogger(__name__)
 
@@ -13,45 +20,77 @@ class WebSearchService:
         self.google_cse_id = os.getenv("GOOGLE_CSE_ID")
         
     def search_google(self, query: str, num_results: int = 5) -> List[Dict]:
-        """Search Google for relevant results - optimized for speed"""
+        """Search Google results via minimal dependencies.
+        Order of strategies:
+          1) Google CSE JSON API if GOOGLE_API_KEY and GOOGLE_CSE_ID are set
+          2) googlesearch (local/dev only)
+          3) DuckDuckGo lite HTML (no bs4, simple regex)
+        """
         try:
-            # Using googlesearch-python (free, no API key needed)
-            results = []
-            search_results = search(query, num_results=num_results, sleep_interval=0.5)  # Faster
-            
-            for i, url in enumerate(search_results):
-                try:
-                    # Get page title and snippet with shorter timeout
-                    response = requests.get(url, timeout=3, headers={  # Reduced timeout
-                        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
-                    })
-                    title = url  # Fallback title
-                    snippet = ""
-                    
-                    if response.status_code == 200:
-                        from bs4 import BeautifulSoup
-                        soup = BeautifulSoup(response.text, 'html.parser')
-                        title = soup.find('title').get_text() if soup.find('title') else url
-                        # Get first paragraph or meta description
-                        meta_desc = soup.find('meta', attrs={'name': 'description'})
-                        if meta_desc:
-                            snippet = meta_desc.get('content', '')[:150]  # Shorter snippet
-                    
+            # 1) Google Custom Search JSON API (recommended for Lambda)
+            if self.google_api_key and self.google_cse_id:
+                api_url = "https://www.googleapis.com/customsearch/v1"
+                params = {
+                    "key": self.google_api_key,
+                    "cx": self.google_cse_id,
+                    "q": query,
+                    "num": max(1, min(num_results, 10)),
+                    "safe": "active",
+                }
+                r = requests.get(api_url, params=params, timeout=6)
+                if r.status_code != 200:
+                    logger.warning(f"CSE API non-200: {r.status_code}")
+                    return []
+                data = r.json()
+                items = data.get("items", []) or []
+                results: List[Dict] = []
+                for i, item in enumerate(items[:num_results]):
                     results.append({
-                        'title': title,
+                        "title": item.get("title", ""),
+                        "url": item.get("link", ""),
+                        "snippet": (item.get("snippet", "") or "")[:200],
+                        "source": "google_cse",
+                        "rank": i + 1,
+                    })
+                return results
+
+            # 2) googlesearch for local/dev
+            if _HAVE_GOOGLESEARCH:
+                results = []
+                search_results = search(query, num_results=num_results, sleep_interval=0.5)
+                for i, url in enumerate(search_results):
+                    results.append({
+                        'title': url,
                         'url': url,
-                        'snippet': snippet,
+                        'snippet': '',
                         'source': 'google',
                         'rank': i + 1
                     })
-                except Exception as e:
-                    logger.warning(f"Error processing URL {url}: {e}")
-                    continue
-                    
+                return results
+
+            # 3) DuckDuckGo lite HTML using simple regex to avoid bs4 dependency
+            ddg_url = "https://duckduckgo.com/html/"
+            headers = {'User-Agent': 'Mozilla/5.0 (compatible; BibleReaderPro/1.0)'}
+            resp = requests.post(ddg_url, data={"q": query}, headers=headers, timeout=6)
+            if resp.status_code != 200:
+                return []
+            import re
+            # Extract result links from anchors with class result__a
+            links = re.findall(r'<a[^>]*class="result__a"[^>]*href="([^"]+)"[^>]*>(.*?)</a>', resp.text, re.IGNORECASE)
+            results: List[Dict] = []
+            for i, (url, title_html) in enumerate(links[:num_results]):
+                # Strip tags from title
+                title = re.sub('<[^<]+?>', '', title_html)
+                results.append({
+                    'title': title or url,
+                    'url': url,
+                    'snippet': '',
+                    'source': 'duckduckgo',
+                    'rank': i + 1
+                })
             return results
-            
         except Exception as e:
-            logger.error(f"Google search error: {e}")
+            logger.error(f"Web search error: {e}")
             return []
     
     def search_reddit(self, query: str, num_results: int = 3) -> List[Dict]:

@@ -17,6 +17,8 @@ from utils.config import Config  # For config parsing, optional
 from utils.helpers import setup_logging  # For standardized logging
 from services.web_search import WebSearchService
 from services.llm_service import LLMService
+from data.oshb_loader import load_verse_interlinear
+import requests as http
 
 # Load env from backend/.env if present
 env_path = Path(__file__).resolve().parent / ".env"
@@ -446,6 +448,10 @@ async def web_search_endpoint(
 ):
     """Search the web for information"""
     try:
+        # Normalize sources to support both repeated query params and comma-separated single value
+        if isinstance(sources, list) and len(sources) == 1 and isinstance(sources[0], str) and "," in sources[0]:
+            sources = [s.strip() for s in sources[0].split(',') if s.strip()]
+
         results = {}
         
         if "google" in sources:
@@ -530,6 +536,148 @@ async def comprehensive_search(
             "error": f"Search failed: {str(e)}",
             "comprehensive_answer": "Unable to process query at this time."
         }
+
+
+# AI Insights: summarize arbitrary user text with optional web context
+@app.post("/api/ai-insights")
+async def ai_insights(
+    text: str = Query(..., description="Passage or verses to summarize"),
+    include_web: bool = True
+):
+    try:
+        bible_like = [{
+            "reference": "User Passage",
+            "text": text
+        }]
+
+        web_results = {}
+        if include_web:
+            web_data = web_search.comprehensive_web_search(text[:200])
+            web_results = {
+                "google": web_data.get("google_results", []),
+                "reddit": web_data.get("reddit_results", []),
+                "youtube": web_data.get("youtube_results", [])
+            }
+
+        summary = llm_service.synthesize_comprehensive_answer(
+            text, bible_like, web_results
+        )
+
+        return {
+            "summary": summary,
+            "web_evidence": web_results
+        }
+    except Exception as e:
+        logger.error(f"AI insights error: {e}")
+        raise HTTPException(status_code=500, detail="AI insights failed")
+
+
+@app.get("/api/interlinear")
+async def interlinear(
+    book: str = Query(...),
+    chapter: int = Query(...),
+    verse: int = Query(...)
+):
+    try:
+        data_dir = str(Path(__file__).resolve().parent / "data")
+        tokens = load_verse_interlinear(data_dir, book, chapter, verse)
+        return {
+            "book": book,
+            "chapter": chapter,
+            "verse": verse,
+            "tokens": tokens
+        }
+    except Exception as e:
+        logger.error(f"Interlinear error: {e}")
+        raise HTTPException(status_code=500, detail="Interlinear lookup failed")
+
+
+# API.Bible integration (requires API_BIBLE_KEY in env)
+API_BIBLE_BASE = "https://api.scripture.api.bible/v1"
+
+def _get_api_bible_key() -> str:
+    key = os.getenv("API_BIBLE_KEY")
+    if key:
+        return key
+    _ensure_env_vars(["API_BIBLE_KEY"])  # attempt fallback parse
+    return os.getenv("API_BIBLE_KEY", "")
+
+def _ensure_env_vars(keys):
+    missing = [k for k in keys if not os.getenv(k)]
+    if not missing:
+        return
+    try:
+        # Fallback parse of backend/.env even if some lines are malformed
+        raw_path = Path(__file__).resolve().parent / ".env"
+        if raw_path.exists():
+            raw = raw_path.read_text(encoding="utf-8", errors="ignore")
+            for k in missing:
+                if k + "=" in raw:
+                    # take substring after k=
+                    start = raw.find(k + "=") + len(k) + 1
+                    end = len(raw)
+                    for sep in ["\r\n", "\n", "\r"]:
+                        idx = raw.find(sep, start)
+                        if idx != -1:
+                            end = min(end, idx)
+                    val = raw[start:end].strip()
+                    if val:
+                        os.environ[k] = val
+    except Exception:
+        pass
+
+
+@app.get("/api/translations-config")
+async def translations_config():
+    _ensure_env_vars([
+        "API_BIBLE_ENGLISH_ID",
+        "API_BIBLE_HEBREW_ID",
+        "API_BIBLE_HINDI_ID",
+        "API_BIBLE_TELUGU_ID",
+    ])
+    return {
+        "default": "KJV_LOCAL",
+        "options": [
+            {"id": "KJV_LOCAL", "label": "English (KJV Local)"},
+            {"id": os.getenv("API_BIBLE_ENGLISH_ID", ""), "label": "English (API.Bible)", "provider": "apibible"},
+            {"id": os.getenv("API_BIBLE_HEBREW_ID", ""), "label": "Hebrew (API.Bible)", "provider": "apibible"},
+            {"id": os.getenv("API_BIBLE_HINDI_ID", ""), "label": "Hindi", "provider": "apibible"},
+            {"id": os.getenv("API_BIBLE_TELUGU_ID", ""), "label": "Telugu", "provider": "apibible"},
+        ]
+    }
+
+
+@app.get("/api/chapter-apibible")
+async def chapter_apibible(
+    bible_id: str = Query(..., description="API.Bible Bible ID"),
+    reference: str = Query(..., description="Reference string e.g., 'Genesis 1'"),
+):
+    api_bible_key = _get_api_bible_key()
+    if not api_bible_key:
+        raise HTTPException(status_code=400, detail="API_BIBLE_KEY not configured")
+    try:
+        url = f"{API_BIBLE_BASE}/bibles/{bible_id}/passages"
+        headers = {"api-key": api_bible_key}
+        params = {
+            "reference": reference,
+            "contentType": "html",
+            "includeVerseNumbers": True,
+            "includeTitles": False,
+            "includeNotes": False,
+            "includeChapterNumbers": True,
+        }
+        resp = http.get(url, headers=headers, params=params, timeout=20)
+        resp.raise_for_status()
+        data = resp.json().get("data", {})
+        return {
+            "reference": reference,
+            "bible_id": bible_id,
+            "content": data.get("content", ""),
+            "copyright": data.get("copyright", ""),
+        }
+    except Exception as e:
+        logger.error(f"API.Bible fetch failed: {e}")
+        raise HTTPException(status_code=500, detail="Failed to fetch chapter from API.Bible")
 
 
 

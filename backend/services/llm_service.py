@@ -1,6 +1,4 @@
 import os
-import openai
-from groq import Groq
 import logging
 import requests
 from typing import List, Dict, Optional
@@ -11,17 +9,9 @@ class LLMService:
     def __init__(self):
         # Read API keys from environment variables
         groq_key = os.getenv("GROQ_API_KEY")
-        openai_key = os.getenv("OPENAI_API_KEY")
         self.hf_token = os.getenv("HF_API_TOKEN")
-        try:
-            self.groq_client = Groq(api_key=groq_key) if groq_key else None
-        except Exception as e:
-            logger.error(f"Failed to initialize Groq client: {e}")
-            self.groq_client = None
-        if openai_key:
-            openai.api_key = openai_key
-        self.openai_client = openai  # Use the module directly
-        self.openai_client = openai  # Use the module directly
+        self.groq_api_key = groq_key or ""
+        self.groq_api_url = "https://api.groq.com/openai/v1/chat/completions"
 
         
     def summarize_verse(self, verse_text: str, reference: str) -> str:
@@ -109,20 +99,49 @@ class LLMService:
         # Collect answers in priority order - using faster, more reliable models
         answers: List[Dict[str, str]] = []
 
-        # 1) Groq (llama-3.1-8b-instant) - FASTEST and most reliable
-        if self.groq_client:
+        # 1) Groq (llama-3.1-8b-instant) - FAST and free-friendly
+        if self.groq_api_key:
             try:
-                groq_resp = self.groq_client.chat.completions.create(
-                    model="llama-3.1-8b-instant",
-                    messages=[{"role": "user", "content": prompt}],
-                    max_tokens=600,  # Reduced for faster response
-                    temperature=0.3
-                )
-                answers.append({"provider": "groq", "model": "llama-3.1-8b-instant", "text": groq_resp.choices[0].message.content.strip()})
+                headers = {
+                    "Authorization": f"Bearer {self.groq_api_key}",
+                    "Content-Type": "application/json",
+                }
+                payload = {
+                    "model": "llama-3.1-8b-instant",
+                    "messages": [{"role": "user", "content": prompt}],
+                    "max_tokens": 600,
+                    "temperature": 0.3,
+                }
+                r = requests.post(self.groq_api_url, headers=headers, json=payload, timeout=30)
+                r.raise_for_status()
+                data = r.json()
+                text = data.get("choices", [{}])[0].get("message", {}).get("content", "").strip()
+                if text:
+                    answers.append({"provider": "groq", "model": "llama-3.1-8b-instant", "text": text})
             except Exception as e:
                 logger.error(f"Groq synthesis failed: {e}")
+                # Try secondary model
+                try:
+                    headers = {
+                        "Authorization": f"Bearer {self.groq_api_key}",
+                        "Content-Type": "application/json",
+                    }
+                    payload = {
+                        "model": "gemma2-9b-it",
+                        "messages": [{"role": "user", "content": prompt}],
+                        "max_tokens": 600,
+                        "temperature": 0.3,
+                    }
+                    r = requests.post(self.groq_api_url, headers=headers, json=payload, timeout=30)
+                    r.raise_for_status()
+                    data = r.json()
+                    text = data.get("choices", [{}])[0].get("message", {}).get("content", "").strip()
+                    if text:
+                        answers.append({"provider": "groq", "model": "gemma2-9b-it", "text": text})
+                except Exception as e2:
+                    logger.error(f"Secondary Groq model failed: {e2}")
 
-        # 2) Hugging Face - Use a better, faster model
+        # 2) Hugging Face - Optional lightweight fallback
         if self.hf_token:
             try:
                 hf_headers = {"Authorization": f"Bearer {self.hf_token}"}
@@ -130,8 +149,8 @@ class LLMService:
                     "inputs": prompt,
                     "parameters": {"max_new_tokens": 600, "temperature": 0.3}
                 }
-                # Use a better, faster model
-                hf_url = "https://api-inference.huggingface.co/models/microsoft/DialoGPT-medium"
+                # Keep a generally accessible model to avoid gating
+                hf_url = "https://api-inference.huggingface.co/models/mistralai/Mistral-7B-Instruct-v0.2"
                 hf_resp = requests.post(hf_url, headers=hf_headers, json=hf_payload, timeout=30)  # Reduced timeout
                 hf_resp.raise_for_status()
                 data = hf_resp.json()
@@ -143,21 +162,9 @@ class LLMService:
                 else:
                     # Some models return [{"summary_text": ...}] or other keys; fallback best-effort
                     text = str(data)
-                answers.append({"provider": "huggingface", "model": "microsoft/DialoGPT-medium", "text": text.strip()})
+                answers.append({"provider": "huggingface", "model": "mistralai/Mistral-7B-Instruct-v0.2", "text": text.strip()})
             except Exception as e:
                 logger.error(f"Hugging Face synthesis failed: {e}")
-
-        # 3) OpenAI (gpt-4o-mini) - Better model with higher rate limits
-        try:
-            oai_resp = self.openai_client.ChatCompletion.create(
-                model="gpt-4o-mini",  # Better than gpt-3.5-turbo, higher rate limits
-                messages=[{"role": "user", "content": prompt}],
-                max_tokens=600,  # Reduced for faster response
-                temperature=0.3
-            )
-            answers.append({"provider": "openai", "model": "gpt-4o-mini", "text": oai_resp.choices[0].message.content.strip()})
-        except Exception as e:
-            logger.error(f"OpenAI synthesis failed: {e}")
 
         if not answers:
             # Fallback: Generate a basic response without external APIs
